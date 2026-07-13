@@ -1,0 +1,45 @@
+# macOS and operating-system files
+.DS_Store
+__MACOSX/
+Thumbs.db
+
+# R session and IDE files
+.Rhistory
+.RData
+.RDataTmp
+.Ruserdata
+.Rproj.user/
+.Renviron
+
+# R Markdown and knitr generated files
+*_cache/
+*_files/
+*.utf8.md
+*.knit.md
+
+# R cache objects
+*.rdb
+*.rdx
+*.RData
+
+# LaTeX temporary files
+*.aux
+*.fls
+*.fdb_latexmk
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# Local raw data
+data/raw/*
+!data/raw/README.md
+
+# Large RKI source files
+Aktuell_Deutschland_SarsCov2_Infektionen.csv
+Aktuell_Deutschland_SarsCov2_Infektionen.txt
+Deutschland_Landkreise_COVID-19-Impfungen.csv
+Intensivregister_Landkreise_Kapazitaeten.csv
+
+# Private academic reference material
+private_reference/

@@ -1,0 +1,998 @@
+---
+title: "Project 3: Forecasting the COVID-19 Cases Series --- Comparisons and Conclusions"
+author: "Tobias Rumpe, Vishal Yadav, Paritosh Sharma"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 5
+)
+```
+
+# Setup
+
+```{r libraries}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(forecast)
+library(jsonlite)
+library(knitr)
+library(rpart)
+library(ranger)
+library(patchwork)
+
+start_date <- as.Date("2020-04-01")
+end_date   <- as.Date("2026-03-31")
+
+max_lag       <- 10
+test_share    <- 0.20
+validation_share_within_train <- 0.20
+ar_p_grid     <- 1:max_lag
+benchmark_p   <- 7
+rf_num_trees  <- 300
+
+set.seed(123)
+```
+
+# Data Import and Cleaning
+
+## Importing RKI data
+
+```{r import-rki}
+rki_url <- paste0(
+  "https://media.githubusercontent.com/media/robert-koch-institut/",
+  "SARS-CoV-2-Infektionen_in_Deutschland/main/",
+  "Aktuell_Deutschland_SarsCov2_Infektionen.csv"
+)
+
+covid_raw <- readr::read_csv(
+  rki_url,
+  locale = locale(encoding = "UTF-8"),
+  show_col_types = FALSE
+) %>%
+  clean_names()
+
+covid_raw %>%
+  summarise(
+    first_date = min(as.Date(meldedatum), na.rm = TRUE),
+    last_date  = max(as.Date(meldedatum), na.rm = TRUE),
+    number_of_rows = n()
+  ) %>%
+  kable(caption = "Raw RKI data overview")
+```
+
+## Filter the analysis period
+
+```{r filter-period}
+covid_filtered <- covid_raw %>%
+  mutate(meldedatum = as.Date(meldedatum)) %>%
+  filter(meldedatum >= start_date, meldedatum <= end_date)
+```
+
+## Aggregate to daily Germany-level cases
+
+```{r aggregate-cases}
+date_calendar <- tibble(date = seq.Date(start_date, end_date, by = "day"))
+
+daily_totals <- covid_filtered %>%
+  group_by(date = meldedatum) %>%
+  summarise(cases = sum(anzahl_fall, na.rm = TRUE), .groups = "drop") %>%
+  right_join(date_calendar, by = "date") %>%
+  arrange(date) %>%
+  mutate(cases = replace_na(cases, 0))
+
+daily_totals %>%
+  summarise(
+    first_date = min(date),
+    last_date  = max(date),
+    number_of_days = n(),
+    total_cases    = sum(cases),
+    missing_cases  = sum(is.na(cases)),
+    negative_cases = sum(cases < 0)
+  ) %>%
+  kable(caption = "Daily aggregated COVID-19 cases")
+```
+
+## Age-group predictors
+
+```{r age-shares}
+daily_age_counts <- covid_filtered %>%
+  mutate(
+    age_group = case_when(
+      altersgruppe == "A00-A04" ~ "age_a00_a04",
+      altersgruppe == "A05-A14" ~ "age_a05_a14",
+      altersgruppe == "A15-A34" ~ "age_a15_a34",
+      altersgruppe == "A35-A59" ~ "age_a35_a59",
+      altersgruppe == "A60-A79" ~ "age_a60_a79",
+      altersgruppe == "A80+"    ~ "age_a80_plus",
+      TRUE ~ "age_unknown"
+    )
+  ) %>%
+  group_by(date = meldedatum, age_group) %>%
+  summarise(age_cases = sum(anzahl_fall, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = age_group, values_from = age_cases, values_fill = 0) %>%
+  right_join(date_calendar, by = "date") %>%
+  arrange(date) %>%
+  mutate(across(starts_with("age_"), ~ replace_na(.x, 0)))
+
+daily_age_shares <- daily_age_counts %>%
+  left_join(daily_totals %>% select(date, cases), by = "date") %>%
+  mutate(
+    across(starts_with("age_"), ~ if_else(cases > 0, .x / cases, 0), .names = "share_{.col}")
+  ) %>%
+  select(date, starts_with("share_age_"))
+
+daily_age_shares %>%
+  mutate(age_share_sum = rowSums(across(starts_with("share_age_")))) %>%
+  summarise(
+    min_age_share_sum  = min(age_share_sum),
+    max_age_share_sum  = max(age_share_sum),
+    mean_age_share_sum = mean(age_share_sum)
+  ) %>%
+  kable(digits = 3, caption = "Check of daily age-group shares")
+```
+
+## Temperature predictor
+
+```{r temperature}
+weather_locations <- tibble(
+  city      = c("Berlin", "Hamburg", "Munich", "Cologne", "Frankfurt", "Leipzig", "Stuttgart"),
+  latitude  = c(52.52, 53.55, 48.14, 50.94, 50.11, 51.34, 48.78),
+  longitude = c(13.41, 10.00, 11.58, 6.96, 8.68, 12.37, 9.18)
+)
+
+get_temperature_data <- function(city, latitude, longitude) {
+  weather_url <- paste0(
+    "https://archive-api.open-meteo.com/v1/archive?",
+    "latitude=", latitude,
+    "&longitude=", longitude,
+    "&start_date=", start_date,
+    "&end_date=", end_date,
+    "&daily=temperature_2m_mean",
+    "&timezone=Europe%2FBerlin",
+    "&temperature_unit=celsius"
+  )
+  raw_weather <- jsonlite::fromJSON(weather_url)
+  tibble(
+    date = as.Date(raw_weather$daily$time),
+    city = city,
+    temp_mean_c = raw_weather$daily$temperature_2m_mean
+  )
+}
+
+temperature_city_daily <- pmap_dfr(weather_locations, get_temperature_data)
+
+temperature_daily <- temperature_city_daily %>%
+  group_by(date) %>%
+  summarise(temp_germany = mean(temp_mean_c, na.rm = TRUE), .groups = "drop")
+
+temperature_daily %>%
+  summarise(
+    missing_temperature = sum(is.na(temp_germany)),
+    mean_temperature    = mean(temp_germany, na.rm = TRUE),
+    sd_temperature      = sd(temp_germany, na.rm = TRUE)
+  ) %>%
+  kable(digits = 3, caption = "Temperature predictor summary")
+```
+
+## Main analysis dataset
+
+```{r main-dataset}
+covid_daily <- daily_totals %>%
+  left_join(daily_age_shares, by = "date") %>%
+  left_join(temperature_daily, by = "date") %>%
+  arrange(date) %>%
+  mutate(
+    log_cases  = log1p(cases),
+    weekday    = wday(date, label = TRUE, abbr = FALSE),
+    start_week = if_else(weekday == "Monday", 1, 0)
+  )
+
+covid_daily %>%
+  summarise(
+    first_date = min(date),
+    last_date  = max(date),
+    number_of_days      = n(),
+    missing_cases       = sum(is.na(cases)),
+    missing_log_cases   = sum(is.na(log_cases)),
+    missing_temperature = sum(is.na(temp_germany))
+  ) %>%
+  kable(caption = "Main daily analysis dataset")
+```
+
+# Feature Engineering: Lagged Predictors
+
+```{r helpers-feature}
+count_from_log <- function(x) {
+  pmax(0, expm1(as.numeric(x)))
+}
+
+rmsfe <- function(actual, forecast) {
+  sqrt(mean((actual - forecast)^2, na.rm = TRUE))
+}
+
+add_lagged_columns <- function(data, cols, max_lag) {
+  out <- data
+  for (col in cols) {
+    for (lag_i in seq_len(max_lag)) {
+      out[[paste0(col, "_lag_", lag_i)]] <- dplyr::lag(out[[col]], lag_i)
+    }
+  }
+  out
+}
+
+age_share_predictors <- c(
+  "share_age_a05_a14",
+  "share_age_a15_a34",
+  "share_age_a35_a59",
+  "share_age_a60_a79",
+  "share_age_a80_plus"
+)
+
+covariate_source_cols <- c("temp_germany", "start_week", age_share_predictors)
+required_cols <- c("date", "cases", "log_cases", covariate_source_cols)
+
+ml_data_raw <- covid_daily %>%
+  select(all_of(required_cols)) %>%
+  add_lagged_columns(cols = c("log_cases", covariate_source_cols), max_lag = max_lag)
+```
+
+```{r predictor-sets}
+case_lag_predictors <- paste0("log_cases_lag_", 1:max_lag)
+
+temp_lag_predictors <- paste0("temp_germany_lag_", 1:max_lag)
+week_lag_predictors <- paste0("start_week_lag_", 1:max_lag)
+age_lag_predictors  <- unlist(map(age_share_predictors, ~ paste0(.x, "_lag_", 1:max_lag)))
+
+covariate_lag_predictors <- c(temp_lag_predictors, week_lag_predictors, age_lag_predictors)
+all_ml_predictors <- c(case_lag_predictors, covariate_lag_predictors)
+
+ml_data <- ml_data_raw %>%
+  select(
+    date,
+    actual_cases     = cases,
+    target_log_cases = log_cases,
+    all_of(all_ml_predictors)
+  ) %>%
+  drop_na()
+
+tibble(
+  first_date     = min(ml_data$date),
+  last_date      = max(ml_data$date),
+  number_of_rows = nrow(ml_data),
+  case_lag_predictors      = length(case_lag_predictors),
+  covariate_lag_predictors = length(covariate_lag_predictors),
+  all_predictors           = length(all_ml_predictors),
+  missing_predictor_values = sum(is.na(as.matrix(ml_data[all_ml_predictors])))
+) %>%
+  kable(caption = "Feature dataset summary")
+```
+
+# Train-Test Split
+
+```{r split}
+n_ml    <- nrow(ml_data)
+n_train <- floor((1 - test_share) * n_ml)
+
+train_data_full <- ml_data %>% slice(1:n_train)
+test_data       <- ml_data %>% slice((n_train + 1):n_ml)
+
+n_fit           <- floor((1 - validation_share_within_train) * nrow(train_data_full))
+train_fit       <- train_data_full %>% slice(1:n_fit)
+validation_data <- train_data_full %>% slice((n_fit + 1):nrow(train_data_full))
+
+bind_rows(
+  tibble(sample = "Training (full)", number_of_days = nrow(train_data_full),
+         first_date = min(train_data_full$date), last_date = max(train_data_full$date)),
+  tibble(sample = "  of which fit",  number_of_days = nrow(train_fit),
+         first_date = min(train_fit$date), last_date = max(train_fit$date)),
+  tibble(sample = "  of which validation", number_of_days = nrow(validation_data),
+         first_date = min(validation_data$date), last_date = max(validation_data$date)),
+  tibble(sample = "Test", number_of_days = nrow(test_data),
+         first_date = min(test_data$date), last_date = max(test_data$date))
+) %>%
+  mutate(share_of_data = number_of_days / n_ml) %>%
+  kable(digits = 3, caption = "Chronological train-test split")
+```
+
+```{r split-plot}
+ml_data %>%
+  mutate(
+    sample = case_when(
+      date <= max(train_fit$date)       ~ "Training",
+      date <= max(validation_data$date) ~ "Validation",
+      TRUE ~ "Test"
+    ),
+    sample = factor(sample, levels = c("Training", "Validation", "Test"))
+  ) %>%
+  ggplot(aes(x = date, y = target_log_cases, colour = sample)) +
+  geom_line(linewidth = 0.3) +
+  labs(title = "Train-Validation-Test Split for Log Cases",
+       x = "Date", y = "log(1 + cases)", colour = "Sample") +
+  theme_minimal()
+```
+
+# ACF, PACF and AR Order Selection
+
+```{r acf-pacf, fig.width=9, fig.height=8}
+acf_plot <- forecast::ggAcf(
+  train_data_full$target_log_cases,
+  lag.max = 40
+) +
+  labs(
+    title = "ACF of Log Cases",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+pacf_plot <- forecast::ggPacf(
+  train_data_full$target_log_cases,
+  lag.max = 40
+) +
+  labs(
+    title = "PACF of Log Cases",
+    x = "Lag in days",
+    y = "PACF"
+  ) +
+  theme_minimal()
+
+acf_plot / pacf_plot +
+  plot_annotation(
+    title = "ACF and PACF of Log Cases (Training Data)",
+    tag_levels = "A"
+  )
+```
+
+```{r ar-order}
+select_ar_order <- function(data, p_grid) {
+  map_dfr(p_grid, function(p) {
+    predictors <- paste0("log_cases_lag_", 1:p)
+    fit <- lm(reformulate(predictors, response = "target_log_cases"), data = data)
+    tibble(p = p, AIC = AIC(fit), BIC = BIC(fit))
+  })
+}
+
+ar_order_search <- select_ar_order(train_data_full, ar_p_grid)
+bic_best_p <- ar_order_search %>% arrange(BIC) %>% slice(1) %>% pull(p)
+
+ar_predictors <- paste0("log_cases_lag_", 1:benchmark_p)
+
+ar_order_search %>%
+  arrange(BIC) %>%
+  kable(digits = 3, caption = "AR order selection by information criteria (training data)")
+```
+
+PACF has spike at 7 and ACF decays slowly.
+
+# Helper and Forecasting Functions
+
+```{r fit-functions}
+fit_tree_model <- function(train_data, predictors, cp, maxdepth, minsplit) {
+  rpart(
+    reformulate(predictors, response = "target_log_cases"),
+    data    = train_data,
+    method  = "anova",
+    model   = TRUE,
+    control = rpart.control(cp = cp, maxdepth = maxdepth, minsplit = minsplit, xval = 0)
+  )
+}
+
+fit_rf_model <- function(train_data, predictors, mtry, min_node_size, sample_fraction, num_trees) {
+  ranger(
+    reformulate(predictors, response = "target_log_cases"),
+    data            = train_data %>% select(target_log_cases, all_of(predictors)),
+    num.trees       = num_trees,
+    mtry            = mtry,
+    min.node.size   = min_node_size,
+    sample.fraction = sample_fraction,
+    seed            = 123
+  )
+}
+```
+
+```{r forecast-functions}
+forecast_one_step_lm <- function(history_data, new_data, predictors) {
+  fit <- lm(reformulate(predictors, response = "target_log_cases"), data = history_data)
+  as.numeric(count_from_log(predict(fit, newdata = new_data)))
+}
+
+forecast_one_step_tree <- function(history_data, new_data, predictors, best_params) {
+  fit <- fit_tree_model(history_data, predictors,
+                        best_params$cp, best_params$maxdepth, best_params$minsplit)
+  as.numeric(count_from_log(predict(fit, newdata = new_data)))
+}
+
+forecast_one_step_rf <- function(history_data, new_data, predictors, best_params) {
+  fit <- fit_rf_model(history_data, predictors,
+                      best_params$mtry, best_params$min_node_size,
+                      best_params$sample_fraction, best_params$num_trees)
+  pred_log <- predict(fit, data = new_data %>% select(all_of(predictors)))$predictions
+  as.numeric(count_from_log(pred_log))
+}
+
+run_one_step_forecast <- function(full_data, test_data, model_name, method,
+                                  predictors, best_params = NULL) {
+  results <- vector("list", nrow(test_data))
+  for (i in seq_len(nrow(test_data))) {
+    current_date <- test_data$date[i]
+    history_data <- full_data %>% filter(date < current_date)
+    new_data     <- test_data %>% slice(i)
+    forecast_value <- switch(
+      method,
+      lm   = forecast_one_step_lm(history_data, new_data, predictors),
+      tree = forecast_one_step_tree(history_data, new_data, predictors, best_params),
+      rf   = forecast_one_step_rf(history_data, new_data, predictors, best_params)
+    )
+    results[[i]] <- tibble(
+      date           = current_date,
+      model          = model_name,
+      actual_cases   = new_data$actual_cases,
+      forecast_cases = forecast_value
+    )
+  }
+  bind_rows(results) %>% mutate(error = actual_cases - forecast_cases)
+}
+
+static_lm_forecast <- function(train_data, test_data, model_name, predictors) {
+  fit   <- lm(reformulate(predictors, response = "target_log_cases"), data = train_data)
+  preds <- as.numeric(count_from_log(predict(fit, newdata = test_data)))
+  tibble(
+    date           = test_data$date,
+    model          = model_name,
+    actual_cases   = test_data$actual_cases,
+    forecast_cases = preds,
+    error          = test_data$actual_cases - preds
+  )
+}
+```
+
+# AR(7) Forecasts
+
+```{r ar-static}
+ar_static_forecast <- static_lm_forecast(
+  train_data_full, test_data, "AR(7) static", ar_predictors
+)
+
+tibble(
+  model = "AR(7) static",
+  RMSFE = rmsfe(ar_static_forecast$actual_cases, ar_static_forecast$forecast_cases)
+) %>%
+  kable(digits = 3, caption = "AR(7) static forecast RMSFE (original scale)")
+```
+
+```{r ar-static-plot}
+ar_static_forecast %>%
+  select(date, actual_cases, forecast_cases) %>%
+  pivot_longer(c(actual_cases, forecast_cases), names_to = "series", values_to = "cases") %>%
+  mutate(series = recode(series, actual_cases = "Actual", forecast_cases = "Forecast")) %>%
+  ggplot(aes(x = date, y = cases, colour = series)) +
+  geom_line(linewidth = 0.4, alpha = 0.85) +
+  scale_colour_manual(values = c(Actual = "red", Forecast = "blue")) +
+  labs(title = paste0("AR(", benchmark_p, ") Static Forecasts vs Actual Cases"),
+       x = "Date", y = "Daily cases", colour = NULL) +
+  theme_minimal()
+```
+
+# Linear Models with Single Covariates
+
+```{r single-covariate-static}
+covariate_groups <- list(
+  "age"           = age_lag_predictors,
+  "start of week" = week_lag_predictors,
+  "temperature"   = temp_lag_predictors
+)
+
+all_covariates_predictors <- c(ar_predictors, covariate_lag_predictors)
+
+single_covariate_static <- imap_dfr(covariate_groups, function(grp, nm) {
+  static_lm_forecast(train_data_full, test_data,
+                     paste0("Linear static: ", nm), c(ar_predictors, grp))
+})
+
+all_covariates_static <- static_lm_forecast(
+  train_data_full, test_data, "Linear static: all covariates", all_covariates_predictors
+)
+
+linear_static_forecasts <- bind_rows(
+  ar_static_forecast, single_covariate_static, all_covariates_static
+)
+
+linear_static_forecasts %>%
+  group_by(model) %>%
+  summarise(RMSFE = rmsfe(actual_cases, forecast_cases), .groups = "drop") %>%
+  arrange(RMSFE) %>%
+  kable(digits = 3, caption = "Static linear forecast RMSFE (fixed coefficients, original scale)")
+```
+
+```{r single-covariate-plot, fig.height=9}
+linear_static_forecasts %>%
+  filter(model != "AR(7) static") %>%
+  select(date, model, actual_cases, forecast_cases) %>%
+  pivot_longer(c(actual_cases, forecast_cases), names_to = "series", values_to = "cases") %>%
+  mutate(series = recode(series, actual_cases = "Actual", forecast_cases = "Forecast")) %>%
+  ggplot(aes(x = date, y = cases, colour = series)) +
+  geom_line(linewidth = 0.35, alpha = 0.85) +
+  facet_wrap(~ model, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = c(Actual = "red", Forecast = "blue")) +
+  labs(title = "Static Linear Forecasts with Single Covariates vs Actual Cases",
+       x = "Date", y = "Daily cases", colour = NULL) +
+  theme_minimal()
+```
+
+# Expanding-Window Linear Forecasts
+
+```{r linear-expanding}
+ar_expanding <- run_one_step_forecast(
+  ml_data, test_data, "AR(7) expanding", "lm", ar_predictors
+)
+
+single_covariate_expanding <- imap_dfr(covariate_groups, function(grp, nm) {
+  run_one_step_forecast(ml_data, test_data,
+                        paste0("Linear expanding: ", nm), "lm", c(ar_predictors, grp))
+})
+
+all_covariates_expanding <- run_one_step_forecast(
+  ml_data, test_data, "Linear expanding: all covariates", "lm", all_covariates_predictors
+)
+
+linear_expanding_forecasts <- bind_rows(
+  ar_expanding, single_covariate_expanding, all_covariates_expanding
+)
+
+linear_expanding_forecasts %>%
+  group_by(model) %>%
+  summarise(RMSFE = rmsfe(actual_cases, forecast_cases), .groups = "drop") %>%
+  arrange(RMSFE) %>%
+  kable(digits = 3, caption = "Expanding-window linear forecast RMSFE (original scale)")
+```
+
+```{r ar-scheme-plot}
+ar_expanding %>%
+  transmute(date, Actual = actual_cases, `Expanding forecast` = forecast_cases) %>%
+  left_join(
+    ar_static_forecast %>% transmute(date, `Static forecast` = forecast_cases),
+    by = "date"
+  ) %>%
+  pivot_longer(-date, names_to = "series", values_to = "cases") %>%
+  ggplot(aes(x = date, y = cases, colour = series)) +
+  geom_line(linewidth = 0.4, alpha = 0.85) +
+  scale_colour_manual(values = c(Actual = "red",
+                                 `Static forecast` = "purple",
+                                 `Expanding forecast` = "blue")) +
+  labs(title = paste0("AR(", benchmark_p, "): Effect of Expanding-Window Re-estimation"),
+       x = "Date", y = "Daily cases", colour = NULL) +
+  theme_minimal()
+```
+
+# Machine-Learning Forecasts
+
+## Hyperparameter tuning
+
+```{r ml-tuning}
+tune_tree_model <- function(train_data, validation_data, predictors) {
+  tuning_grid <- expand_grid(
+    cp       = c(0.0001, 0.0005, 0.001, 0.005, 0.01),
+    maxdepth = c(3, 5, 7, 10),
+    minsplit = c(10, 20, 50)
+  )
+  pmap_dfr(tuning_grid, function(cp, maxdepth, minsplit) {
+    fit  <- fit_tree_model(train_data, predictors, cp, maxdepth, minsplit)
+    pred <- count_from_log(predict(fit, newdata = validation_data))
+    tibble(cp = cp, maxdepth = maxdepth, minsplit = minsplit,
+           validation_RMSFE = rmsfe(validation_data$actual_cases, pred))
+  }) %>%
+    arrange(validation_RMSFE)
+}
+
+tune_rf_model <- function(train_data, validation_data, predictors) {
+  n_predictors <- length(predictors)
+  mtry_values  <- unique(pmin(c(2, 3, 5, 8, 10, 15, 27), n_predictors))
+  tuning_grid  <- expand_grid(
+    mtry            = mtry_values,
+    min_node_size   = c(5, 10, 20, 50),
+    sample_fraction = c(0.7, 0.9, 1.0)
+  )
+  pmap_dfr(tuning_grid, function(mtry, min_node_size, sample_fraction) {
+    fit  <- fit_rf_model(train_data, predictors, mtry, min_node_size,
+                         sample_fraction, rf_num_trees)
+    pred <- count_from_log(
+      predict(fit, data = validation_data %>% select(all_of(predictors)))$predictions
+    )
+    tibble(mtry = mtry, min_node_size = min_node_size,
+           sample_fraction = sample_fraction, num_trees = rf_num_trees,
+           validation_RMSFE = rmsfe(validation_data$actual_cases, pred))
+  }) %>%
+    arrange(validation_RMSFE)
+}
+
+tree_lags_params <- tune_tree_model(train_fit, validation_data, case_lag_predictors) %>% slice(1)
+tree_cov_params  <- tune_tree_model(train_fit, validation_data, all_ml_predictors)  %>% slice(1)
+rf_lags_params   <- tune_rf_model(train_fit, validation_data, case_lag_predictors)  %>% slice(1)
+rf_cov_params    <- tune_rf_model(train_fit, validation_data, all_ml_predictors)    %>% slice(1)
+
+bind_rows(
+  tree_lags_params %>% mutate(model = "Regression Tree: lags only") %>%
+    transmute(model, setting = paste0("cp=", cp, ", maxdepth=", maxdepth, ", minsplit=", minsplit),
+              validation_RMSFE),
+  tree_cov_params %>% mutate(model = "Regression Tree: lags + covariates") %>%
+    transmute(model, setting = paste0("cp=", cp, ", maxdepth=", maxdepth, ", minsplit=", minsplit),
+              validation_RMSFE),
+  rf_lags_params %>% mutate(model = "Random Forest: lags only") %>%
+    transmute(model, setting = paste0("mtry=", mtry, ", min.node=", min_node_size,
+                                      ", frac=", sample_fraction),
+              validation_RMSFE),
+  rf_cov_params %>% mutate(model = "Random Forest: lags + covariates") %>%
+    transmute(model, setting = paste0("mtry=", mtry, ", min.node=", min_node_size,
+                                      ", frac=", sample_fraction),
+              validation_RMSFE)
+) %>%
+  kable(digits = 3, caption = "Selected machine-learning hyperparameters (validation set)")
+```
+
+## Lagged cases only
+
+```{r ml-lags}
+tree_lags_forecast <- run_one_step_forecast(
+  ml_data, test_data, "Regression Tree: lags only", "tree",
+  case_lag_predictors, tree_lags_params
+)
+
+rf_lags_forecast <- run_one_step_forecast(
+  ml_data, test_data, "Random Forest: lags only", "rf",
+  case_lag_predictors, rf_lags_params
+)
+```
+
+## Lagged cases plus covariates
+
+```{r ml-covariates}
+tree_cov_forecast <- run_one_step_forecast(
+  ml_data, test_data, "Regression Tree: lags + covariates", "tree",
+  all_ml_predictors, tree_cov_params
+)
+
+rf_cov_forecast <- run_one_step_forecast(
+  ml_data, test_data, "Random Forest: lags + covariates", "rf",
+  all_ml_predictors, rf_cov_params
+)
+
+ml_forecasts <- bind_rows(
+  tree_lags_forecast, tree_cov_forecast, rf_lags_forecast, rf_cov_forecast
+)
+```
+
+```{r ml-plot, fig.height=9}
+ml_forecasts %>%
+  select(date, model, actual_cases, forecast_cases) %>%
+  pivot_longer(c(actual_cases, forecast_cases), names_to = "series", values_to = "cases") %>%
+  mutate(series = recode(series, actual_cases = "Actual", forecast_cases = "Forecast")) %>%
+  ggplot(aes(x = date, y = cases, colour = series)) +
+  geom_line(linewidth = 0.35, alpha = 0.85) +
+  facet_wrap(~ model, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = c(Actual = "red", Forecast = "blue")) +
+  labs(title = "Machine-Learning One-Step-Ahead Test Forecasts vs Actual Cases",
+       x = "Date", y = "Daily cases", colour = NULL) +
+  theme_minimal()
+```
+
+# Forecast Collection and RMSFE Comparison
+
+```{r collect-forecasts}
+all_forecasts <- bind_rows(
+  linear_static_forecasts,
+  linear_expanding_forecasts,
+  ml_forecasts
+)
+
+rmsfe_table <- all_forecasts %>%
+  group_by(model) %>%
+  summarise(
+    RMSFE      = rmsfe(actual_cases, forecast_cases),
+    MAE        = mean(abs(error), na.rm = TRUE),
+    mean_error = mean(error, na.rm = TRUE),
+    n          = n(),
+    .groups    = "drop"
+  ) %>%
+  arrange(RMSFE) %>%
+  mutate(rank = row_number()) %>%
+  select(rank, model, RMSFE, MAE, mean_error, n)
+
+rmsfe_table %>%
+  kable(digits = 3, caption = "RMSFE of all forecasts on the common test period (original scale)")
+```
+
+```{r rmsfe-bars, fig.height=7}
+rmsfe_table %>%
+  mutate(model = fct_reorder(model, RMSFE)) %>%
+  ggplot(aes(x = RMSFE, y = model)) +
+  geom_col() +
+  labs(title = "Test RMSFE Across All Forecasts", x = "Test RMSFE", y = NULL) +
+  theme_minimal()
+```
+
+# Diebold-Mariano Tests
+
+```{r dm-setup}
+errors_wide <- all_forecasts %>%
+  select(date, model, error) %>%
+  pivot_wider(names_from = model, values_from = error) %>%
+  arrange(date)
+
+run_dm_test <- function(errors_wide, model_a, model_b, h = 1, power = 2) {
+  e1 <- errors_wide[[model_a]]
+  e2 <- errors_wide[[model_b]]
+  ok <- is.finite(e1) & is.finite(e2)
+  res <- tryCatch(
+    forecast::dm.test(e1[ok], e2[ok], alternative = "two.sided", h = h, power = power),
+    error = function(e) NULL
+  )
+  if (is.null(res)) {
+    tibble(model_a = model_a, model_b = model_b, DM_stat = NA_real_, p_value = NA_real_)
+  } else {
+    tibble(model_a = model_a, model_b = model_b,
+           DM_stat = as.numeric(res$statistic), p_value = res$p.value)
+  }
+}
+```
+
+```{r dm-main}
+dm_models <- c(
+  "AR(7) expanding",
+  "Linear expanding: all covariates",
+  "Regression Tree: lags only",
+  "Regression Tree: lags + covariates",
+  "Random Forest: lags only",
+  "Random Forest: lags + covariates"
+)
+
+dm_pairs <- combn(dm_models, 2, simplify = FALSE)
+
+dm_results <- map_dfr(dm_pairs, ~ run_dm_test(errors_wide, .x[1], .x[2])) %>%
+  mutate(
+    better_model     = if_else(DM_stat < 0, model_a, model_b),
+    significant_5pct = if_else(p_value < 0.05, "yes", "no")
+  )
+
+dm_results %>%
+  kable(digits = 3,
+        caption = "Diebold-Mariano tests (squared-error loss, h = 1). A negative statistic favours model_a.")
+```
+
+```{r dm-scheme}
+dm_scheme <- bind_rows(
+  run_dm_test(errors_wide, "AR(7) static", "AR(7) expanding"),
+  run_dm_test(errors_wide, "Linear static: all covariates", "Linear expanding: all covariates")
+) %>%
+  mutate(better_model = if_else(DM_stat < 0, model_a, model_b),
+         significant_5pct = if_else(p_value < 0.05, "yes", "no"))
+
+dm_scheme %>%
+  kable(digits = 3, caption = "Diebold-Mariano tests: static versus expanding-window re-estimation")
+```
+
+# Conclusions
+
+```{r discussion-values}
+ar_rmsfe_value <- rmsfe_table %>% filter(model == "AR(7) expanding") %>% pull(RMSFE)
+best_overall   <- rmsfe_table %>% slice_min(RMSFE, n = 1, with_ties = FALSE)
+best_linear    <- rmsfe_table %>% filter(str_detect(model, "Linear|AR")) %>% slice_min(RMSFE, n = 1, with_ties = FALSE)
+best_ml        <- rmsfe_table %>% filter(str_detect(model, "Tree|Forest")) %>% slice_min(RMSFE, n = 1, with_ties = FALSE)
+```
+
+The common test period provides a direct comparison of all forecasts on the original cases scale. The best overall result was obtained by **`r best_overall$model[[1]]`**, with an RMSFE of **`r format(round(best_overall$RMSFE[[1]], 3), nsmall = 3)`**. The strongest linear specification was **`r best_linear$model[[1]]`**, with an RMSFE of **`r format(round(best_linear$RMSFE[[1]], 3), nsmall = 3)`**, while the expanding AR(7) benchmark produced an RMSFE of **`r format(round(ar_rmsfe_value[[1]], 3), nsmall = 3)`**.
+
+The results show that regular re-estimation was useful for the linear models. Both expanding-window comparisons improved on their static counterparts, and the Diebold-Mariano tests indicated statistically significant differences at the 5% level. Adding lagged covariates also improved the expanding linear forecast relative to the AR benchmark. In contrast, the random forest based only on lagged cases performed better than the random forest that also included the covariates. This suggests that recent case dynamics contained most of the predictive information needed by the best machine-learning model, while the additional predictors were more useful in the linear setting.
+
+The remaining forecast errors were not distributed evenly over time. They were largest during periods of sharp movement in the cases series, when the level changed more quickly than the models could follow. The conclusions should therefore be interpreted as a comparison of one-step-ahead predictive performance within this sample rather than as evidence of a stable structural relationship.
+
+\newpage
+\appendix
+
+# Additional Diagnostic Figures
+
+```{r appendix-dm-matrix, fig.width=10, fig.height=8, fig.align='center', fig.cap='Visual summary of the pairwise Diebold-Mariano tests among the six central expanding-window forecasts. Shaded cells mark significant differences at the 5% level.'}
+dm_model_labels <- c(
+  "AR(7) expanding" = "AR(7)",
+  "Linear expanding: all covariates" = "Linear + covariates",
+  "Regression Tree: lags only" = "Tree: lags only",
+  "Regression Tree: lags + covariates" = "Tree: lags + covariates",
+  "Random Forest: lags only" = "RF: lags only",
+  "Random Forest: lags + covariates" = "RF: lags + covariates"
+)
+
+dm_matrix_data <- bind_rows(
+  dm_results %>%
+    select(model_a, model_b, DM_stat, p_value),
+  dm_results %>%
+    transmute(
+      model_a = model_b,
+      model_b = model_a,
+      DM_stat = -DM_stat,
+      p_value = p_value
+    ),
+  tibble(
+    model_a = dm_models,
+    model_b = dm_models,
+    DM_stat = 0,
+    p_value = NA_real_
+  )
+) %>%
+  mutate(
+    model_a = recode(model_a, !!!dm_model_labels),
+    model_b = recode(model_b, !!!dm_model_labels),
+    significance = case_when(
+      is.na(p_value) ~ "Same model",
+      p_value < 0.05 ~ "Significant at 5%",
+      TRUE ~ "Not significant"
+    ),
+    cell_label = case_when(
+      is.na(p_value) ~ "-",
+      p_value < 0.001 ~ "p < 0.001",
+      TRUE ~ paste0("p = ", format(round(p_value, 3), nsmall = 3))
+    ),
+    model_a = factor(model_a, levels = rev(unname(dm_model_labels))),
+    model_b = factor(model_b, levels = unname(dm_model_labels))
+  )
+
+dm_matrix_plot <- ggplot(
+  dm_matrix_data,
+  aes(x = model_b, y = model_a, fill = significance)
+) +
+  geom_tile(colour = "grey70", linewidth = 0.4) +
+  geom_text(aes(label = cell_label), size = 3) +
+  scale_fill_manual(
+    values = c(
+      "Same model" = "grey85",
+      "Not significant" = "white",
+      "Significant at 5%" = "grey55"
+    )
+  ) +
+  labs(
+    title = "Pairwise Diebold-Mariano Test Matrix",
+    subtitle = "Cell entries report two-sided p-values under squared-error loss",
+    x = NULL,
+    y = NULL,
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid = element_blank(),
+    legend.position = "bottom"
+  )
+
+dir.create("figures", showWarnings = FALSE, recursive = TRUE)
+ggsave(
+  filename = "figures/appendix_dm_matrix.png",
+  plot = dm_matrix_plot,
+  width = 10,
+  height = 8,
+  dpi = 300
+)
+
+dm_matrix_plot
+```
+
+The matrix presents the full pairwise test results in a compact form. The shaded cells identify comparisons for which equal predictive accuracy is rejected at the 5% level.
+
+```{r appendix-additional-residual-checks, fig.width=11, fig.height=9, fig.align='center', fig.cap='Additional residual checks for the best-performing forecasts. The remaining error structure is concentrated in episodes of sharp movement in the series.'}
+top_residual_models <- rmsfe_table %>%
+  slice_head(n = 2) %>%
+  pull(model)
+
+residual_check_data <- all_forecasts %>%
+  filter(model %in% top_residual_models) %>%
+  group_by(model) %>%
+  arrange(date, .by_group = TRUE) %>%
+  mutate(
+    actual_change = actual_cases - lag(actual_cases),
+    absolute_change = abs(actual_change),
+    absolute_error = abs(error)
+  ) %>%
+  ungroup() %>%
+  mutate(model = factor(model, levels = top_residual_models))
+
+residual_acf_data <- residual_check_data %>%
+  group_split(model) %>%
+  map_dfr(function(model_data) {
+    model_errors <- model_data$error[is.finite(model_data$error)]
+    acf_result <- stats::acf(
+      model_errors,
+      lag.max = 40,
+      plot = FALSE,
+      na.action = na.pass
+    )
+    tibble(
+      model = as.character(model_data$model[[1]]),
+      lag = as.numeric(acf_result$lag),
+      acf = as.numeric(acf_result$acf),
+      confidence = 1.96 / sqrt(length(model_errors))
+    )
+  }) %>%
+  mutate(model = factor(model, levels = top_residual_models))
+
+residual_time_plot <- ggplot(
+  residual_check_data,
+  aes(x = date, y = error)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.4) +
+  geom_line(linewidth = 0.35) +
+  facet_wrap(~ model, ncol = 1, scales = "free_y") +
+  labs(
+    title = "Residuals over the Test Period",
+    x = "Date",
+    y = "Actual - forecast"
+  ) +
+  theme_minimal()
+
+residual_acf_plot <- ggplot(
+  residual_acf_data,
+  aes(x = lag, y = acf)
+) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  geom_hline(aes(yintercept = confidence), linetype = "dashed", linewidth = 0.35) +
+  geom_hline(aes(yintercept = -confidence), linetype = "dashed", linewidth = 0.35) +
+  geom_segment(aes(xend = lag, y = 0, yend = acf), linewidth = 0.35) +
+  facet_wrap(~ model, ncol = 1) +
+  labs(
+    title = "Residual Autocorrelation",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+movement_error_plot <- residual_check_data %>%
+  filter(is.finite(absolute_change)) %>%
+  ggplot(aes(x = absolute_change, y = absolute_error)) +
+  geom_point(alpha = 0.45, size = 1.2) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.6) +
+  facet_wrap(~ model, ncol = 1, scales = "free") +
+  labs(
+    title = "Forecast Error and Daily Movement",
+    x = "Absolute daily change in actual cases",
+    y = "Absolute forecast error"
+  ) +
+  theme_minimal()
+
+residual_qq_plot <- ggplot(
+  residual_check_data,
+  aes(sample = error)
+) +
+  stat_qq(size = 1.1, alpha = 0.55) +
+  stat_qq_line(linewidth = 0.5) +
+  facet_wrap(~ model, ncol = 1, scales = "free") +
+  labs(
+    title = "Residual Quantile-Quantile Plots",
+    x = "Theoretical quantiles",
+    y = "Sample quantiles"
+  ) +
+  theme_minimal()
+
+additional_residual_checks_plot <-
+  (residual_time_plot | residual_acf_plot) /
+  (movement_error_plot | residual_qq_plot) +
+  plot_annotation(tag_levels = "A")
+
+ggsave(
+  filename = "figures/appendix_additional_residual_checks.png",
+  plot = additional_residual_checks_plot,
+  width = 11,
+  height = 9,
+  dpi = 300
+)
+
+additional_residual_checks_plot
+```
+
+The residual diagnostics confirm that the largest errors occur around abrupt changes in the observed series. The autocorrelation and quantile-quantile panels provide additional checks on remaining temporal dependence and tail behaviour.

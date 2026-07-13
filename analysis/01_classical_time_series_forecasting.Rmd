@@ -1,0 +1,399 @@
+---
+title: "Point Forecasts of COVID-19 New Cases and Deaths in Germany"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+## The analysis period is fixed from April 1, 2020 to March 31, 2026.
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(forecast)
+library(knitr)
+
+start_date <- as.Date("2020-04-01")
+end_date   <- as.Date("2026-03-31")
+```
+
+## The COVID-19 data is imported directly from the Robert Koch Institute GitHub repository. The script is reproducible.
+
+```{r}
+rki_url <- "https://media.githubusercontent.com/media/robert-koch-institut/SARS-CoV-2-Infektionen_in_Deutschland/main/Aktuell_Deutschland_SarsCov2_Infektionen.csv"
+
+covid_raw <- readr::read_csv(
+  rki_url,
+  locale = locale(encoding = "UTF-8"),
+  show_col_types = FALSE
+)
+
+covid_raw <- covid_raw %>%
+  clean_names()
+
+glimpse(covid_raw)
+```
+
+## Before cleaning the data, the available variables and the full date range are checked. This confirms whether the required columns for cases, deaths, reporting date, and age group are present.
+
+```{r}
+colnames(covid_raw)
+
+covid_raw %>%
+  mutate(meldedatum = as.Date(meldedatum)) %>%
+  summarise(
+    first_date = min(meldedatum, na.rm = TRUE),
+    last_date  = max(meldedatum, na.rm = TRUE),
+    number_of_rows = n()
+  )
+```
+## The dataset is restricted to the assignment period from April 1, 2020 to March 31, 2026.
+
+```{r}
+covid_filtered <- covid_raw %>%
+  mutate(meldedatum = as.Date(meldedatum)) %>%
+  filter(meldedatum >= start_date, meldedatum <= end_date)
+
+covid_filtered %>%
+  summarise(
+    first_date = min(meldedatum, na.rm = TRUE),
+    last_date  = max(meldedatum, na.rm = TRUE),
+    number_of_rows = n()
+  )
+```
+
+## The age-group variable is checked because it will later be used to build predictors for the forecasting models.
+
+```{r}
+covid_filtered %>%
+  count(altersgruppe, sort = TRUE)
+```
+
+##This section aggregates the grouped RKI data into one daily Germany-level time series. The forecasting task needs one observation per day for total new cases and total new deaths.
+
+```{r}
+daily_totals_raw <- covid_filtered %>%
+  group_by(date = meldedatum) %>%
+  summarise(
+    cases = sum(anzahl_fall, na.rm = TRUE),
+    deaths = sum(anzahl_todesfall, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+date_calendar <- tibble(
+  date = seq.Date(start_date, end_date, by = "day")
+)
+
+daily_totals <- date_calendar %>%
+  left_join(daily_totals_raw, by = "date") %>%
+  mutate(
+    cases = replace_na(cases, 0),
+    deaths = replace_na(deaths, 0)
+  )
+
+daily_totals %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    number_of_days = n(),
+    total_cases = sum(cases),
+    total_deaths = sum(deaths)
+  )
+```
+##This section checks whether the daily aggregation has produced a complete daily time series and whether negative daily values occur.
+
+```{r}
+daily_totals %>%
+  summarise(
+    missing_case_days = sum(is.na(cases)),
+    missing_death_days = sum(is.na(deaths)),
+    zero_case_days = sum(cases == 0),
+    zero_death_days = sum(deaths == 0),
+    negative_case_days = sum(cases < 0),
+    negative_death_days = sum(deaths < 0)
+  )
+```
+
+##This section creates daily case counts for each age group. These variables will later be converted into lagged age-group predictors.
+
+```{r}
+daily_age_counts_raw <- covid_filtered %>%
+  mutate(
+    age_group = case_when(
+      altersgruppe == "A00-A04" ~ "age_a00_a04",
+      altersgruppe == "A05-A14" ~ "age_a05_a14",
+      altersgruppe == "A15-A34" ~ "age_a15_a34",
+      altersgruppe == "A35-A59" ~ "age_a35_a59",
+      altersgruppe == "A60-A79" ~ "age_a60_a79",
+      altersgruppe == "A80+"    ~ "age_a80_plus",
+      altersgruppe == "unbekannt" ~ "age_unknown"
+    )
+  ) %>%
+  group_by(date = meldedatum, age_group) %>%
+  summarise(
+    age_cases = sum(anzahl_fall, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = age_group,
+    values_from = age_cases,
+    values_fill = 0
+  )
+
+daily_age_counts <- date_calendar %>%
+  left_join(daily_age_counts_raw, by = "date") %>%
+  mutate(
+    across(starts_with("age_"), ~ replace_na(.x, 0))
+  )
+
+daily_age_counts %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    number_of_days = n(),
+    across(starts_with("age_"), sum)
+  )
+```
+
+##This section converts age-group case counts into shares of total daily cases. Shares are useful because they describe the age structure of infections instead of only the absolute number of cases.
+
+```{r}
+daily_age_shares <- daily_age_counts %>%
+  left_join(
+    daily_totals %>% select(date, cases),
+    by = "date"
+  ) %>%
+  mutate(
+    across(
+      starts_with("age_"),
+      ~ if_else(cases > 0, .x / cases, 0),
+      .names = "share_{.col}"
+    )
+  ) %>%
+  select(date, starts_with("share_age_"))
+
+daily_age_shares %>%
+  mutate(age_share_sum = rowSums(across(starts_with("share_age_")))) %>%
+  summarise(
+    min_age_share_sum = min(age_share_sum),
+    max_age_share_sum = max(age_share_sum),
+    mean_age_share_sum = mean(age_share_sum)
+  )
+```
+
+##This section combines daily cases, deaths, age-group counts, age-group shares, log-transformed variables, differenced log variables, and weekday information into one dataset.
+
+```{r}
+covid_daily <- daily_totals %>%
+  left_join(daily_age_counts, by = "date") %>%
+  left_join(daily_age_shares, by = "date") %>%
+  mutate(
+    log_cases = log1p(cases),
+    log_deaths = log1p(deaths),
+    d_log_cases = log_cases - lag(log_cases),
+    d_log_deaths = log_deaths - lag(log_deaths),
+    weekday = wday(date, label = TRUE, abbr = FALSE)
+  )
+
+covid_daily %>%
+  select(
+    date, cases, deaths, log_cases, log_deaths,
+    d_log_cases, d_log_deaths, weekday
+  ) %>%
+  head(10)
+```
+
+##This section checks the size, date range, and missing values in the daily analysis dataset.
+
+```{r}
+covid_daily %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    number_of_days = n(),
+    missing_cases = sum(is.na(cases)),
+    missing_deaths = sum(is.na(deaths)),
+    missing_d_log_cases = sum(is.na(d_log_cases)),
+    missing_d_log_deaths = sum(is.na(d_log_deaths))
+  )
+```
+
+## This section plots the original daily new cases and deaths. These plots help us see the main COVID waves, reporting patterns, and changes in the level of the series over time.
+
+```{r}
+cases_plot <- ggplot(covid_daily, aes(x = date, y = cases)) +
+  geom_line(linewidth = 0.3) +
+  labs(
+    title = "Daily New COVID-19 Cases in Germany",
+    x = "Date",
+    y = "New cases"
+  ) +
+  theme_minimal()
+
+deaths_plot <- ggplot(covid_daily, aes(x = date, y = deaths)) +
+  geom_line(linewidth = 0.3) +
+  labs(
+    title = "Daily New COVID-19 Deaths in Germany",
+    x = "Date",
+    y = "New deaths"
+  ) +
+  theme_minimal()
+
+cases_plot
+deaths_plot
+```
+##This section plots the log-transformed series. The transformation reduces the effect of very large COVID waves and makes the variation more comparable across high and low periods.
+
+```{r}
+log_cases_plot <- ggplot(covid_daily, aes(x = date, y = log_cases)) +
+  geom_line(linewidth = 0.3) +
+  labs(
+    title = "Log-Transformed Daily New COVID-19 Cases",
+    x = "Date",
+    y = "log(1 + cases)"
+  ) +
+  theme_minimal()
+
+log_deaths_plot <- ggplot(covid_daily, aes(x = date, y = log_deaths)) +
+  geom_line(linewidth = 0.3) +
+  labs(
+    title = "Log-Transformed Daily New COVID-19 Deaths",
+    x = "Date",
+    y = "log(1 + deaths)"
+  ) +
+  theme_minimal()
+
+log_cases_plot
+log_deaths_plot
+```
+##This section plots the first differences of the log-transformed series. These variables represent daily changes in the logged series and are used to reduce trend and changing levels before fitting autoregressive models.
+
+```{r}
+d_log_cases_plot <- ggplot(covid_daily, aes(x = date, y = d_log_cases)) +
+  geom_line(linewidth = 0.3, na.rm = TRUE) +
+  labs(
+    title = "Differenced Log Daily New COVID-19 Cases",
+    x = "Date",
+    y = "Difference of log(1 + cases)"
+  ) +
+  theme_minimal()
+
+d_log_deaths_plot <- ggplot(covid_daily, aes(x = date, y = d_log_deaths)) +
+  geom_line(linewidth = 0.3, na.rm = TRUE) +
+  labs(
+    title = "Differenced Log Daily New COVID-19 Deaths",
+    x = "Date",
+    y = "Difference of log(1 + deaths)"
+  ) +
+  theme_minimal()
+
+d_log_cases_plot
+d_log_deaths_plot
+```
+
+##This section shows the autocorrelation and partial autocorrelation of the log-transformed cases series. These plots help us understand the persistence and possible lag structure before choosing autoregressive models.
+
+```{r}
+forecast::ggAcf(covid_daily$log_cases, lag.max = 60) +
+  labs(
+    title = "ACF of Log-Transformed Daily New Cases",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+forecast::ggPacf(covid_daily$log_cases, lag.max = 60) +
+  labs(
+    title = "PACF of Log-Transformed Daily New Cases",
+    x = "Lag in days",
+    y = "PACF"
+  ) +
+  theme_minimal()
+```
+
+##This section shows the autocorrelation and partial autocorrelation of the log-transformed deaths series. These plots help us understand whether daily deaths are strongly related to previous days.
+
+```{r}
+forecast::ggAcf(covid_daily$log_deaths, lag.max = 60) +
+  labs(
+    title = "ACF of Log-Transformed Daily New Deaths",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+forecast::ggPacf(covid_daily$log_deaths, lag.max = 60) +
+  labs(
+    title = "PACF of Log-Transformed Daily New Deaths",
+    x = "Lag in days",
+    y = "PACF"
+  ) +
+  theme_minimal()
+```
+##This section shows the autocorrelation and partial autocorrelation after log transformation and differencing. If the correlations become weaker, this supports the use of differencing.
+
+```{r}
+forecast::ggAcf(na.omit(covid_daily$d_log_cases), lag.max = 60) +
+  labs(
+    title = "ACF of Differenced Log Daily New Cases",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+forecast::ggPacf(na.omit(covid_daily$d_log_cases), lag.max = 60) +
+  labs(
+    title = "PACF of Differenced Log Daily New Cases",
+    x = "Lag in days",
+    y = "PACF"
+  ) +
+  theme_minimal()
+```
+## This section shows the autocorrelation and partial autocorrelation after log transformation and differencing for deaths.
+
+```{r}
+forecast::ggAcf(na.omit(covid_daily$d_log_deaths), lag.max = 60) +
+  labs(
+    title = "ACF of Differenced Log Daily New Deaths",
+    x = "Lag in days",
+    y = "ACF"
+  ) +
+  theme_minimal()
+
+forecast::ggPacf(na.omit(covid_daily$d_log_deaths), lag.max = 60) +
+  labs(
+    title = "PACF of Differenced Log Daily New Deaths",
+    x = "Lag in days",
+    y = "PACF"
+  ) +
+  theme_minimal()
+```
+This section gives a compact numerical summary of the original, log-transformed, and differenced log series.
+
+```{r}
+covid_daily %>%
+  summarise(
+    mean_cases = mean(cases),
+    sd_cases = sd(cases),
+    mean_deaths = mean(deaths),
+    sd_deaths = sd(deaths),
+    mean_log_cases = mean(log_cases),
+    sd_log_cases = sd(log_cases),
+    mean_log_deaths = mean(log_deaths),
+    sd_log_deaths = sd(log_deaths),
+    mean_d_log_cases = mean(d_log_cases, na.rm = TRUE),
+    sd_d_log_cases = sd(d_log_cases, na.rm = TRUE),
+    mean_d_log_deaths = mean(d_log_deaths, na.rm = TRUE),
+    sd_d_log_deaths = sd(d_log_deaths, na.rm = TRUE)
+  ) %>%
+  kable(digits = 4)
+```
+

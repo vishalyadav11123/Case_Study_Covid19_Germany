@@ -1,0 +1,733 @@
+---
+title: "Project 2: Machine Learning Forecasts of COVID-19 Cases in Germany"
+author: "Tobias Rumpe, Vishal Yadav, Paritosh Sharma"
+date: "2026-06-17"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+# Setup
+
+This project continues the COVID-19 forecasting analysis from Project 1.  
+The focus is now on machine learning methods for forecasting the daily cases series in Germany.  
+We first prepare the same daily COVID-19 cases dataset and covariates as before. Later, regression trees and random forests will be used for one-step-ahead forecasts.
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 5
+)
+
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(jsonlite)
+library(knitr)
+library(rpart)
+library(rpart.plot)
+library(ranger)
+
+# Analysis period
+start_date <- as.Date("2020-04-01")
+end_date   <- as.Date("2026-03-31")
+
+#maximum lag length to 10
+max_lag <- 10
+
+# Forecasting setup
+train_share <- 0.80
+validation_share_within_train <- 0.20
+```
+
+# Data Import and Cleaning
+## Importing RKI data
+```{r}
+rki_url <- "https://media.githubusercontent.com/media/robert-koch-institut/SARS-CoV-2-Infektionen_in_Deutschland/main/Aktuell_Deutschland_SarsCov2_Infektionen.csv"
+
+covid_raw <- readr::read_csv(
+  rki_url,
+  locale = locale(encoding = "UTF-8"),
+  show_col_types = FALSE
+) %>%
+  clean_names()
+
+covid_raw %>%
+  summarise(
+    first_date = min(as.Date(meldedatum), na.rm = TRUE),
+    last_date = max(as.Date(meldedatum), na.rm = TRUE),
+    number_of_rows = n()
+  ) %>%
+  kable(caption = "Raw RKI data overview")
+```
+ 
+## Filter the analysis period
+```{r}
+covid_filtered <- covid_raw %>%
+  mutate(meldedatum = as.Date(meldedatum)) %>%
+  filter(meldedatum >= start_date, meldedatum <= end_date)
+
+covid_filtered %>%
+  summarise(
+    first_date = min(meldedatum),
+    last_date = max(meldedatum),
+    number_of_rows = n()
+  ) %>%
+  kable(caption = "Filtered RKI data overview")
+```
+
+## Aggregate to daily Germany-level cases
+
+The raw RKI data is reported by region, age group, gender, and date.
+For this project, we aggregate the data to one daily Germany-level cases series.
+```{r}
+date_calendar <- tibble(
+  date = seq.Date(start_date, end_date, by = "day")
+)
+
+daily_totals <- covid_filtered %>%
+  group_by(date = meldedatum) %>%
+  summarise(
+    cases = sum(anzahl_fall, na.rm = TRUE),
+    deaths = sum(anzahl_todesfall, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  right_join(date_calendar, by = "date") %>%
+  arrange(date) %>%
+  mutate(
+    cases = replace_na(cases, 0),
+    deaths = replace_na(deaths, 0)
+  )
+
+daily_totals %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    number_of_days = n(),
+    total_cases = sum(cases),
+    total_deaths = sum(deaths),
+    missing_cases = sum(is.na(cases)),
+    missing_deaths = sum(is.na(deaths)),
+    negative_cases = sum(cases < 0),
+    negative_deaths = sum(deaths < 0)
+  ) %>%
+  kable(caption = "Daily aggregated COVID-19 data")
+```
+
+## Age-group predictors
+We create daily age-group case shares. These shares describe the distribution of cases across age groups on each day.
+
+```{r}
+daily_age_counts <- covid_filtered %>%
+  mutate(
+    age_group = case_when(
+      altersgruppe == "A00-A04" ~ "age_a00_a04",
+      altersgruppe == "A05-A14" ~ "age_a05_a14",
+      altersgruppe == "A15-A34" ~ "age_a15_a34",
+      altersgruppe == "A35-A59" ~ "age_a35_a59",
+      altersgruppe == "A60-A79" ~ "age_a60_a79",
+      altersgruppe == "A80+"    ~ "age_a80_plus",
+      altersgruppe == "unbekannt" ~ "age_unknown",
+      TRUE ~ "age_unknown"
+    )
+  ) %>%
+  group_by(date = meldedatum, age_group) %>%
+  summarise(
+    age_cases = sum(anzahl_fall, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = age_group,
+    values_from = age_cases,
+    values_fill = 0
+  ) %>%
+  right_join(date_calendar, by = "date") %>%
+  arrange(date) %>%
+  mutate(across(starts_with("age_"), ~ replace_na(.x, 0)))
+
+daily_age_shares <- daily_age_counts %>%
+  left_join(daily_totals %>% select(date, cases), by = "date") %>%
+  mutate(
+    across(
+      starts_with("age_"),
+      ~ if_else(cases > 0, .x / cases, 0),
+      .names = "share_{.col}"
+    )
+  ) %>%
+  select(date, starts_with("share_age_"))
+
+daily_age_shares %>%
+  mutate(age_share_sum = rowSums(across(starts_with("share_age_")))) %>%
+  summarise(
+    min_age_share_sum = min(age_share_sum),
+    max_age_share_sum = max(age_share_sum),
+    mean_age_share_sum = mean(age_share_sum)
+  ) %>%
+  kable(digits = 3, caption = "Check of daily age-group shares")
+```
+
+## Temperature predictor
+
+Daily mean temperature is downloaded for seven selected German cities and then averaged.
+This gives a simple Germany-level temperature proxy.
+```{r}
+weather_locations <- tibble(
+  city = c("Berlin", "Hamburg", "Munich", "Cologne", "Frankfurt", "Leipzig", "Stuttgart"),
+  latitude = c(52.52, 53.55, 48.14, 50.94, 50.11, 51.34, 48.78),
+  longitude = c(13.41, 10.00, 11.58, 6.96, 8.68, 12.37, 9.18)
+)
+
+get_temperature_data <- function(city, latitude, longitude) {
+  weather_url <- paste0(
+    "https://archive-api.open-meteo.com/v1/archive?",
+    "latitude=", latitude,
+    "&longitude=", longitude,
+    "&start_date=", start_date,
+    "&end_date=", end_date,
+    "&daily=temperature_2m_mean",
+    "&timezone=Europe%2FBerlin",
+    "&temperature_unit=celsius"
+  )
+  
+  raw_weather <- jsonlite::fromJSON(weather_url)
+  
+  tibble(
+    date = as.Date(raw_weather$daily$time),
+    city = city,
+    temp_mean_c = raw_weather$daily$temperature_2m_mean
+  )
+}
+
+temperature_city_daily <- pmap_dfr(weather_locations, get_temperature_data)
+
+temperature_daily <- temperature_city_daily %>%
+  group_by(date) %>%
+  summarise(
+    temp_germany = mean(temp_mean_c, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+temperature_daily %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    missing_temperature = sum(is.na(temp_germany)),
+    mean_temperature = mean(temp_germany, na.rm = TRUE),
+    sd_temperature = sd(temp_germany, na.rm = TRUE)
+  ) %>%
+  kable(digits = 3, caption = "Temperature predictor summary")
+```
+
+## Main analysis dataset
+
+We now combine the daily cases series, age-share predictors, temperature, and calendar information.
+The models will use log_cases as the forecasting target.
+
+```{r}
+covid_daily <- daily_totals %>%
+  left_join(daily_age_counts, by = "date") %>%
+  left_join(daily_age_shares, by = "date") %>%
+  left_join(temperature_daily, by = "date") %>%
+  arrange(date) %>%
+  mutate(
+    log_cases = log1p(cases),
+    weekday = wday(date, label = TRUE, abbr = FALSE),
+    start_week = if_else(weekday == "Monday", 1, 0),
+    day_of_year = yday(date)
+  )
+
+covid_daily %>%
+  summarise(
+    first_date = min(date),
+    last_date = max(date),
+    number_of_days = n(),
+    missing_cases = sum(is.na(cases)),
+    missing_log_cases = sum(is.na(log_cases)),
+    missing_temperature = sum(is.na(temp_germany)),
+    missing_start_week = sum(is.na(start_week))
+  ) %>%
+  kable(caption = "Main daily analysis dataset for Project 2")
+```
+
+```{r}
+covid_daily %>%
+  select(date, cases, log_cases) %>%
+  pivot_longer(cols = c(cases, log_cases), names_to = "series", values_to = "value") %>%
+  ggplot(aes(x = date, y = value)) +
+  geom_line(linewidth = 0.3) +
+  facet_wrap(~ series, ncol = 1, scales = "free_y") +
+  labs(
+    title = "Daily COVID-19 Cases and Log-Transformed Cases",
+    x = "Date",
+    y = "Value"
+  ) +
+  theme_minimal()
+```
+
+
+```{r helper-functions-ml}
+# Convert predictions from log scale back to the original cases scale
+count_from_log <- function(x) {
+  pmax(0, expm1(as.numeric(x)))
+}
+
+# Root Mean Squared Forecast Error
+rmsfe <- function(actual, forecast) {
+  sqrt(mean((actual - forecast)^2, na.rm = TRUE))
+}
+
+# To create lagged columns
+add_lagged_columns <- function(data, cols, max_lag) {
+  out <- data
+  
+  for (col in cols) {
+    for (lag_i in seq_len(max_lag)) {
+      out[[paste0(col, "_lag_", lag_i)]] <- dplyr::lag(out[[col]], lag_i)
+    }
+  }
+  
+  out
+}
+```
+
+# Lagged case and covariate predictors
+
+The first predictor set contains only lagged values of the cases series.
+The second predictor set adds lagged covariates: temperature, start-of-week dummy, and age-group shares.
+
+```{r}
+
+age_share_predictors <- c(
+  "share_age_a05_a14",
+  "share_age_a15_a34",
+  "share_age_a35_a59",
+  "share_age_a60_a79",
+  "share_age_a80_plus"
+)
+
+
+covariate_source_cols <- c(
+  "temp_germany",
+  "start_week",
+  age_share_predictors
+)
+
+
+required_cols <- c("date", "cases", "log_cases", covariate_source_cols)
+
+missing_required_cols <- setdiff(required_cols, names(covid_daily))
+
+if (length(missing_required_cols) > 0) {
+  stop(
+    "The following required columns are missing: ",
+    paste(missing_required_cols, collapse = ", ")
+  )
+}
+
+# lags for the target series and all covariates
+ml_data_raw <- covid_daily %>%
+  select(all_of(required_cols)) %>%
+  add_lagged_columns(
+    cols = c("log_cases", covariate_source_cols),
+    max_lag = max_lag
+  )
+
+# only lagged log cases
+case_lag_predictors <- paste0("log_cases_lag_", 1:max_lag)
+
+# lagged log cases plus lagged covariates
+covariate_lag_predictors <- unlist(
+  map(covariate_source_cols, ~ paste0(.x, "_lag_", 1:max_lag))
+)
+
+all_ml_predictors <- c(case_lag_predictors, covariate_lag_predictors)
+
+# The first 10 rows are dropped because lagged predictors are not available there
+ml_data <- ml_data_raw %>%
+  select(
+    date,
+    actual_cases = cases,
+    target_log_cases = log_cases,
+    all_of(case_lag_predictors),
+    all_of(covariate_lag_predictors)
+  ) %>%
+  drop_na()
+
+feature_summary <- tibble(
+  first_date = min(ml_data$date),
+  last_date = max(ml_data$date),
+  number_of_rows = nrow(ml_data),
+  number_of_case_lag_predictors = length(case_lag_predictors),
+  number_of_covariate_lag_predictors = length(covariate_lag_predictors),
+  number_of_all_predictors = length(all_ml_predictors),
+  missing_target_values = sum(is.na(ml_data$target_log_cases)),
+  missing_predictor_values = sum(is.na(as.matrix(ml_data[all_ml_predictors])))
+)
+
+feature_summary %>%
+  kable(caption = "Dataset summary")
+```
+
+```{r}
+predictor_set_summary <- tibble(
+  predictor_set = c(
+    "Lagged cases only",
+    "Lagged cases plus lagged covariates"
+  ),
+  predictors = c(
+    paste(case_lag_predictors, collapse = ", "),
+    paste(all_ml_predictors, collapse = ", ")
+  ),
+  number_of_predictors = c(
+    length(case_lag_predictors),
+    length(all_ml_predictors)
+  )
+)
+
+predictor_set_summary %>%
+  select(predictor_set, number_of_predictors) %>%
+  kable(caption = "Predictor sets")
+```
+
+#Train-validation-test split
+
+We use a chronological split.
+The last 20% of the data is the test set.
+The first 80% is training, and the last part of the training block is used as validation data for hyperparameter tuning.
+
+```{r}
+n_ml <- nrow(ml_data)
+
+n_train_validation <- floor(train_share * n_ml)
+
+train_validation_data <- ml_data %>%
+  slice(1:n_train_validation)
+
+test_data_ml <- ml_data %>%
+  slice((n_train_validation + 1):n_ml)
+
+n_train_model <- floor((1 - validation_share_within_train) * nrow(train_validation_data))
+
+train_data_ml <- train_validation_data %>%
+  slice(1:n_train_model)
+
+validation_data_ml <- train_validation_data %>%
+  slice((n_train_model + 1):nrow(train_validation_data))
+
+split_summary_ml <- bind_rows(
+  tibble(
+    sample = "Training",
+    number_of_days = nrow(train_data_ml),
+    first_date = min(train_data_ml$date),
+    last_date = max(train_data_ml$date),
+    share_of_ml_data = nrow(train_data_ml) / n_ml
+  ),
+  tibble(
+    sample = "Validation",
+    number_of_days = nrow(validation_data_ml),
+    first_date = min(validation_data_ml$date),
+    last_date = max(validation_data_ml$date),
+    share_of_ml_data = nrow(validation_data_ml) / n_ml
+  ),
+  tibble(
+    sample = "Test",
+    number_of_days = nrow(test_data_ml),
+    first_date = min(test_data_ml$date),
+    last_date = max(test_data_ml$date),
+    share_of_ml_data = nrow(test_data_ml) / n_ml
+  )
+)
+
+split_summary_ml %>%
+  kable(digits = 3, caption = "Train-validation-test split")
+```
+
+```{r}
+ml_data_split_plot <- ml_data %>%
+  mutate(
+    sample = case_when(
+      date <= max(train_data_ml$date) ~ "Training",
+      date <= max(validation_data_ml$date) ~ "Validation",
+      TRUE ~ "Test"
+    ),
+    sample = factor(sample, levels = c("Training", "Validation", "Test"))
+  )
+
+ggplot(ml_data_split_plot, aes(x = date, y = target_log_cases, colour = sample)) +
+  geom_line(linewidth = 0.3) +
+  labs(
+    title = "Train-Validation-Test Split for Log Cases",
+    x = "Date",
+    y = "log(1 + cases)",
+    colour = "Sample"
+  ) +
+  theme_minimal()
+```
+# Regression Tree Models
+
+Two regression tree models are considered:
+
+1. A tree using only lagged cases.
+2. A tree using lagged cases plus lagged covariates.
+
+## Hyperparameter tuning for regression trees
+
+```{r regression-tree-tuning-functions}
+# Fit regression tree model
+fit_tree_model <- function(train_data, predictors, cp, maxdepth, minsplit) {
+  
+  model_formula <- as.formula(
+    paste("target_log_cases ~", paste(predictors, collapse = " + "))
+  )
+  
+  rpart(
+    formula = model_formula,
+    data = train_data,
+    method = "anova",
+    model = TRUE,
+    control = rpart.control(
+      cp = cp,
+      maxdepth = maxdepth,
+      minsplit = minsplit,
+      xval = 0
+    )
+  )
+}
+
+# Evaluating one regression tree model on validation data
+evaluate_tree_model <- function(train_data, validation_data, predictors, cp, maxdepth, minsplit) {
+  
+  fit <- fit_tree_model(
+    train_data = train_data,
+    predictors = predictors,
+    cp = cp,
+    maxdepth = maxdepth,
+    minsplit = minsplit
+  )
+  
+  pred_log <- predict(fit, newdata = validation_data)
+  pred_cases <- count_from_log(pred_log)
+  
+  tibble(
+    cp = cp,
+    maxdepth = maxdepth,
+    minsplit = minsplit,
+    validation_RMSFE = rmsfe(validation_data$actual_cases, pred_cases)
+  )
+}
+
+tune_tree_model <- function(train_data, validation_data, predictors, model_name) {
+  
+  tuning_grid <- expand_grid(
+    cp = c(0.0001, 0.0005, 0.001, 0.005, 0.01),
+    maxdepth = c(3, 5, 7, 10),
+    minsplit = c(10, 20, 50)
+  )
+  
+  tuning_results <- pmap_dfr(
+    tuning_grid,
+    function(cp, maxdepth, minsplit) {
+      evaluate_tree_model(
+        train_data = train_data,
+        validation_data = validation_data,
+        predictors = predictors,
+        cp = cp,
+        maxdepth = maxdepth,
+        minsplit = minsplit
+      )
+    }
+  ) %>%
+    mutate(model = model_name) %>%
+    arrange(validation_RMSFE)
+  
+  tuning_results
+}
+```
+
+```{r}
+# Lagged cases only
+tree_lags_tuning <- tune_tree_model(
+  train_data = train_data_ml,
+  validation_data = validation_data_ml,
+  predictors = case_lag_predictors,
+  model_name = "Regression Tree: lagged cases only"
+)
+
+# Lagged cases plus lagged covariates
+tree_covariates_tuning <- tune_tree_model(
+  train_data = train_data_ml,
+  validation_data = validation_data_ml,
+  predictors = all_ml_predictors,
+  model_name = "Regression Tree: lagged cases plus covariates"
+)
+
+tree_tuning_results <- bind_rows(
+  tree_lags_tuning,
+  tree_covariates_tuning
+)
+
+tree_tuning_results %>%
+  group_by(model) %>%
+  slice_min(validation_RMSFE, n = 10, with_ties = FALSE) %>%
+  ungroup() %>%
+  group_by(model) %>%
+  mutate(rank = row_number()) %>%
+  ungroup() %>%
+  mutate(
+    cp = formatC(cp, format = "f", digits = 5)
+  ) %>%
+  select(model, rank, cp, maxdepth, minsplit, validation_RMSFE) %>%
+  kable(digits = 3, caption = "Top 10 validation results for regression tree models")
+```
+```{r}
+best_tree_lags <- tree_lags_tuning %>%
+  slice_min(validation_RMSFE, n = 1, with_ties = FALSE)
+
+best_tree_covariates <- tree_covariates_tuning %>%
+  slice_min(validation_RMSFE, n = 1, with_ties = FALSE)
+
+selected_tree_hyperparameters <- bind_rows(
+  best_tree_lags,
+  best_tree_covariates
+) %>%
+  select(model, cp, maxdepth, minsplit, validation_RMSFE)
+
+selected_tree_hyperparameters %>%
+  mutate(
+    cp = formatC(cp, format = "f", digits = 5)
+  ) %>%
+  kable(digits = 3, caption = "Selected regression tree hyperparameters")
+```
+
+
+## Visual check
+
+```{r fit-selected-regression-trees}
+fit_tree_lags_selected <- fit_tree_model(
+  train_data = train_data_ml,
+  predictors = case_lag_predictors,
+  cp = best_tree_lags$cp,
+  maxdepth = best_tree_lags$maxdepth,
+  minsplit = best_tree_lags$minsplit
+)
+
+fit_tree_covariates_selected <- fit_tree_model(
+  train_data = train_data_ml,
+  predictors = all_ml_predictors,
+  cp = best_tree_covariates$cp,
+  maxdepth = best_tree_covariates$maxdepth,
+  minsplit = best_tree_covariates$minsplit
+)
+
+fit_tree_display <- fit_tree_model(
+  train_data = train_data_ml,
+  predictors = case_lag_predictors,
+  cp = best_tree_lags$cp,
+  maxdepth = 3,
+  minsplit = best_tree_lags$minsplit
+)
+```
+
+
+```{r}
+rpart.plot(
+  fit_tree_display,
+  main = " Regression Tree",
+  type = 2,
+  extra = 101,
+  fallen.leaves = TRUE,
+  roundint = FALSE,
+  cex = 0.85
+)
+```
+## Regression tree variable importance
+
+Although the two tree plots have a similar upper structure, the variable importance table allows us to compare whether the covariate model actually uses additional predictors.
+
+```{r}
+
+extract_tree_importance <- function(fit, model_name, top_n = 15) {
+  
+  importance_values <- fit$variable.importance
+  
+  if (is.null(importance_values)) {
+    return(
+      tibble(
+        model = model_name,
+        variable = NA_character_,
+        importance = NA_real_
+      )
+    )
+  }
+  
+  tibble(
+    model = model_name,
+    variable = names(importance_values),
+    importance = as.numeric(importance_values)
+  ) %>%
+    arrange(desc(importance)) %>%
+    mutate(
+      relative_importance = importance / max(importance),
+      rank = row_number()
+    ) %>%
+    slice(1:top_n)
+}
+
+tree_importance_lags <- extract_tree_importance(
+  fit = fit_tree_lags_selected,
+  model_name = "Regression Tree: lagged cases only",
+  top_n = 10
+)
+
+tree_importance_covariates <- extract_tree_importance(
+  fit = fit_tree_covariates_selected,
+  model_name = "Regression Tree: lagged cases plus covariates",
+  top_n = 15
+)
+
+tree_importance_all <- bind_rows(
+  tree_importance_lags,
+  tree_importance_covariates
+)
+
+tree_importance_all %>%
+  select(model, rank, variable, importance, relative_importance) %>%
+  kable(
+    digits = 3,
+    caption = "Variable importance of selected regression tree models"
+  )
+```
+
+```{r}
+tree_importance_all %>%
+  mutate(
+    variable = fct_reorder(variable, relative_importance)
+  ) %>%
+  ggplot(aes(x = relative_importance, y = variable)) +
+  geom_col() +
+  facet_wrap(~ model, scales = "free_y") +
+  labs(
+    title = "Regression Tree Variable Importance",
+    x = "Relative importance",
+    y = "Variable"
+  ) +
+  theme_minimal()
+```
+
+#Conclusion
+As we can see that log_cases_lag_7 has the most important which justfies the weekly structure as backed by previous analysis.
+
+
+
+
+
+
+
+
+
+
+
