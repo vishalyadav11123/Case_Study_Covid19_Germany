@@ -1,45 +1,45 @@
-# Reports
+# Academic Reports
 
-This folder contains the main academic reports for the Germany COVID-19 forecasting case study.
-
-## 01 — Classical Time-Series Forecasting
+## 01 - Classical Time-Series Forecasting
 
 **File:** `01_classical_time_series_report.pdf`
 
-Main methods:
+Forecasts daily cases and deaths using:
 
-- baseline autoregressive models;
-- ARX models with external predictors;
-- annual seasonal-lag models; and
-- 30-day rolling-origin forecasting.
+- autoregressive models;
+- ARX models with temperature, weekday, and age-group predictors;
+- annual seasonal autoregressive lags;
+- 59 rolling-origin windows with a 30-day horizon.
 
-The report studies both daily cases and deaths.
+The annual seasonal-lag model performed best for both targets.
 
-## 02 — Machine-Learning Forecasting
+## 02 - Machine-Learning Forecasting
 
 **File:** `02_machine_learning_report.pdf`
 
-Main methods:
+Compares:
 
 - regression trees;
 - random forests;
-- lagged-case predictors;
-- lagged calendar, temperature, and age-group predictors;
-- validation-based tuning; and
-- one-step-ahead expanding-window forecasts.
+- lagged cases only;
+- lagged cases plus lagged covariates.
 
-## 03 — Final Model Comparison
+The lag-only random forest achieved the lowest test RMSFE.
 
-The final report is currently being completed and will be added as:
+## 03 - Final Model Comparison and Diebold-Mariano Tests
 
-```text
-03_final_model_comparison_report.pdf
-```
+**File:** `03_final_model_comparison_report.pdf`
 
-## Comparison Warning
+Places 14 one-step-ahead forecasts on a common 437-day test period and evaluates:
 
-The reports use different forecast horizons and evaluation designs. Their RMSFE values should therefore not be interpreted as directly comparable without considering the methodological differences.
+- static versus expanding estimation;
+- linear models with individual and combined covariates;
+- regression trees;
+- random forests;
+- pairwise Diebold-Mariano tests.
 
-## Data-Snapshot Note
+The lag-only random forest ranked first, while expanding estimation significantly improved the central linear benchmarks.
 
-The Robert Koch Institute source can be revised retrospectively. Small differences in total cases and deaths across reports reflect the source snapshot available when each analysis was completed.
+## Important Comparison Note
+
+The first report uses 30-day rolling forecast windows for cases and deaths. The second and third reports use one-step-ahead forecasts for cases. RMSFE values should only be compared within a common evaluation design.

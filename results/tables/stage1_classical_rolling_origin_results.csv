@@ -1,0 +1,7 @@
+target,model,short_run_order_p,seasonal_order_P,seasonal_period,rolling_windows,mean_30_day_rmsfe,sd_window_rmsfe
+Cases,Seasonal AR with annual lags,21,1,365,59,206.019,208.243
+Cases,ARX,28,,,59,232.378,235.892
+Cases,AR baseline,35,,,59,265.976,294.762
+Deaths,Seasonal AR with annual lags,21,1,365,59,3.854,3.003
+Deaths,ARX,28,,,59,4.369,3.909
+Deaths,AR baseline,29,,,59,4.712,4.486

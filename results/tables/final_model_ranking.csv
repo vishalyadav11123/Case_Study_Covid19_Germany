@@ -1,0 +1,15 @@
+rank,model,rmsfe,mae,mean_error,test_days
+1,"Random Forest, case lags",177.406,75.651,37.778,437
+2,"Random Forest, all predictors",182.644,78.002,39.739,437
+3,"Linear expanding, all covariates",206.086,103.132,38.599,437
+4,"Linear expanding, start of week",208.91,98.198,46.323,437
+5,"Regression Tree, case lags",209.277,100.813,17.767,437
+6,"Linear expanding, age shares",217.643,112.529,21.249,437
+7,"Linear expanding, temperature",217.769,103.69,43.432,437
+8,AR(7) expanding,218.189,104.352,33.373,437
+9,"Regression Tree, all predictors",220.934,109.739,18.524,437
+10,"Linear static, all covariates",221.876,114.492,44.47,437
+11,"Linear static, start of week",222.178,103.562,49.175,437
+12,"Linear static, temperature",223.815,106.238,45.095,437
+13,AR(7) static,224.175,106.858,35.264,437
+14,"Linear static, age shares",227.582,120.979,21.968,437

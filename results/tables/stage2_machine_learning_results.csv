@@ -1,0 +1,5 @@
+rank,method,predictor_set,test_days,rmsfe,mae,mean_error
+1,Random Forest,Lagged cases only,437,177.74,75.755,37.907
+2,Random Forest,Lagged cases and covariates,437,181.954,77.868,39.633
+3,Regression Tree,Lagged cases only,437,209.285,100.824,17.749
+4,Regression Tree,Lagged cases and covariates,437,220.943,109.75,18.506
