@@ -568,7 +568,6 @@ Contributors across the three stages included:
 - Vishal Yadav
 - Tobias Rumpe
 - Paritosh Sharma
-- Huong Vo
 
 The original reports retain the appropriate stage-specific attribution. This public portfolio repository was reorganised, documented, and prepared for GitHub by **Vishal Yadav**.
 
